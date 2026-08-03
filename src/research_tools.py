@@ -126,7 +126,9 @@ def pdf_bytes_to_text(pdf_bytes: bytes, max_pages: Optional[int] = None) -> str:
 
         buf_in = BytesIO(pdf_bytes)
         buf_out = BytesIO()
-        extract_text_to_fp(buf_in, buf_out)
+        # Bound the page count: pdfminer has no timeout of its own and can be
+        # very slow (or effectively hang) on large/malformed PDFs.
+        extract_text_to_fp(buf_in, buf_out, maxpages=max_pages or 6)
         return buf_out.getvalue().decode("utf-8", errors="ignore")
     except Exception as e:
         raise RuntimeError(f"PDF text extraction failed: {e}")
@@ -350,7 +352,16 @@ tavily_tool_def = {
 ## Wikipedia search tool
 
 from typing import List, Dict
+import socket
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as _FutTimeout
 import wikipedia
+
+# The `wikipedia` package issues its HTTP requests with no timeout, so a
+# stalled connection can block the calling thread forever. Backstop at the
+# socket level, and bound the whole call with an executor timeout so a hang
+# surfaces as an {"error": ...} result instead of an unbounded freeze.
+socket.setdefaulttimeout(30)
+_wiki_pool = ThreadPoolExecutor(max_workers=2)
 
 
 def wikipedia_search_tool(query: str, sentences: int = 5) -> List[Dict]:
@@ -364,12 +375,17 @@ def wikipedia_search_tool(query: str, sentences: int = 5) -> List[Dict]:
     Returns:
         List[Dict]: A list with a single dictionary containing title, summary, and URL.
     """
-    try:
-        page_title = wikipedia.search(query)[0]
-        page = wikipedia.page(page_title)
-        summary = wikipedia.summary(page_title, sentences=sentences)
 
+    def _do():
+        page_title = wikipedia.search(query)[0]
+        page = wikipedia.page(page_title, auto_suggest=False)
+        summary = wikipedia.summary(page_title, sentences=sentences, auto_suggest=False)
         return [{"title": page.title, "summary": summary, "url": page.url}]
+
+    try:
+        return _wiki_pool.submit(_do).result(timeout=25)
+    except _FutTimeout:
+        return [{"error": "Wikipedia lookup timed out after 25s"}]
     except Exception as e:
         return [{"error": str(e)}]
 
